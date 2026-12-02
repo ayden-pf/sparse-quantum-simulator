@@ -23,6 +23,7 @@ dev = [
 # Benchmark circuit generation (GHZ, Mermin-Bell, ...).
 bench = [
     "supermarq>=0.5",
+    "matplotlib>=3.8"
 ]
 
 [tool.setuptools.packages.find]
