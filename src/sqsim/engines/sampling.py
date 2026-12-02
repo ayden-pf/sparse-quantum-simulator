@@ -66,6 +66,9 @@ def counts_from_samples(
     ones) says how many shots each row stands for. Rows that format to the same
     key are merged.
     """
+    if not circuit.measurements:
+        shots = len(bits) if weights is None else int(np.sum(weights))
+        return {"0" * circuit.num_clbits: shots} if shots else {}
     bits = np.asarray(bits, dtype=np.uint8).reshape(-1, len(circuit.measurements))
     if weights is None:
         weights = np.ones(len(bits), dtype=np.int64)
@@ -75,7 +78,8 @@ def counts_from_samples(
     chars[:, columns] = _ZERO + bits
 
     rows, inverse = np.unique(chars, axis=0, return_inverse=True)
-    totals = np.bincount(inverse.reshape(-1), weights=weights, minlength=len(rows))
+    totals = np.zeros(len(rows), dtype=np.int64)
+    np.add.at(totals, inverse.reshape(-1), weights)
     return {
         row.tobytes().decode("ascii"): int(total)
         for row, total in zip(rows, totals)

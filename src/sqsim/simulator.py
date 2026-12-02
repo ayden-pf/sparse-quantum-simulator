@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import inspect
 from typing import Any
 
@@ -13,17 +14,22 @@ from qiskit import QuantumCircuit
 
 from sqsim.convert import from_qiskit
 from sqsim.engines import get_engine
-from sqsim.engines.sampling import SeedLike
+from sqsim.engines.sampling import SeedLike, check_sampling_args
 
 
 class Result:
     """Outcome of one run. Mirrors qiskit.result.Result.get_counts()."""
 
-    def __init__(self, counts: dict[str, int]) -> None:
+    def __init__(self, counts: dict[str, int], stats: dict[str, int | float] | None = None) -> None:
         self._counts = counts
+        self._stats = {} if stats is None else stats
 
     def get_counts(self) -> dict[str, int]:
         return dict(self._counts)
+
+    def get_stats(self) -> dict[str, int | float]:
+        """Return tensor-network cost statistics when available."""
+        return dict(self._stats)
 
 
 class Job:
@@ -37,32 +43,37 @@ class Job:
 
 
 class Simulator:
-    """Samples measurement counts of a QuantumCircuit.
+    """Sample measurement counts using a registered engine.
 
-    ``method`` picks the engine (see :data:`sqsim.engines.ENGINES`):
-
-    * ``"dense"`` (default): full state vector, exact, memory 16 * 2**n bytes.
-    * ``"mps"``: matrix product state. Options: ``max_bond_dimension``
-      (default unlimited, i.e. exact), ``cutoff`` (relative discarded weight
-      per SVD), ``layout`` (qubit placed on each chain site).
-
-    Any other keyword arguments are passed to the engine, and are checked here
-    so a typo fails immediately rather than at ``run``.
+    Engine settings are checked at construction. Pass shots and seed to run().
     """
 
     def __init__(self, method: str = "dense", **options: Any) -> None:
         self._engine = get_engine(method)
         try:
-            inspect.signature(self._engine.sample_counts).bind(None, 1, **options)
+            inspect.signature(self._engine.sample_counts).bind(None, 1, seed=None, **options)
         except TypeError as exc:
             raise ValueError(f"invalid options for method {method!r}: {exc}") from None
         self.method = method
         self.options = options
 
     def run(self, circuit: QuantumCircuit, shots: int = 1024, seed: SeedLike = None) -> Job:
-        flat = self._engine.sample_counts(from_qiskit(circuit), shots, seed=seed, **self.options)
-        counts = {_split_registers(circuit, key): n for key, n in flat.items()}
-        return Job(Result(counts))
+        ir = from_qiskit(circuit, decompose_wide_gates=self.method == "ttn")
+        run_with_state = getattr(self._engine, "run", None)
+        stats = {}
+        if run_with_state is None:
+            flat = self._engine.sample_counts(ir, shots, seed=seed, **self.options)
+        elif not ir.num_qubits:
+            check_sampling_args(ir, shots)
+            flat = {"0" * ir.num_clbits: shots}
+        else:
+            flat, state = run_with_state(ir, shots, seed=seed, **self.options)
+            stats = asdict(state.stats)
+        counts: dict[str, int] = {}
+        for key, count in flat.items():
+            formatted = _split_registers(circuit, key)
+            counts[formatted] = counts.get(formatted, 0) + count
+        return Job(Result(counts, stats))
 
 
 def _split_registers(qc: QuantumCircuit, key: str) -> str:

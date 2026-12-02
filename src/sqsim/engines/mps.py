@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
-import scipy.linalg
 
+from sqsim.engines._linalg import DEFAULT_CUTOFF, num_to_keep, svd
 from sqsim.engines.sampling import SeedLike, check_sampling_args, counts_from_samples
 from sqsim.ir import Circuit, Gate, GateKind
-
-DEFAULT_CUTOFF = 1e-24  # Default relative discarded weight per SVD. Drops only numerical noise.
 
 
 # What a simulation cost. All fields are cumulative over the run.
@@ -191,10 +190,10 @@ class MPS:
 
     # Truncated SVD, renormalized so the state keeps its norm. Updates stats.
     def _svd(self, matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        u, s, vh = _svd(matrix)
+        u, s, vh = svd(matrix)
         weights = s**2
         total = weights.sum()
-        keep = _num_to_keep(weights, total, self.cutoff, self.max_bond_dimension)
+        keep = num_to_keep(weights, total, self.cutoff, self.max_bond_dimension)
 
         self.stats.num_svds += 1
         if keep < s.size:
@@ -249,14 +248,50 @@ class MPS:
 # --- engine functions ----------------------------------------------------------
 
 
+def interaction_layout(circuit: Circuit) -> list[int]:
+    """Place frequently interacting qubits near one another on the chain."""
+    neighbors: list[dict[int, int]] = [{} for _ in range(circuit.num_qubits)]
+    for gate in circuit.gates:
+        for a, b in combinations(gate.qubits, 2):
+            weight = neighbors[a].get(b, 0) + 1
+            neighbors[a][b] = neighbors[b][a] = weight
+
+    degree = [sum(edges.values()) for edges in neighbors]
+    remaining = set(range(circuit.num_qubits))
+    layout = []
+    while remaining:
+        start = min(remaining, key=lambda q: (degree[q], q))
+        queue = [start]
+        remaining.remove(start)
+        for qubit in queue:
+            adjacent = sorted(
+                neighbors[qubit].keys() & remaining,
+                key=lambda other: (-neighbors[qubit][other], degree[other], other),
+            )
+            queue.extend(adjacent)
+            remaining.difference_update(adjacent)
+        layout.extend(queue)
+
+    sites = {qubit: site for site, qubit in enumerate(layout)}
+    original_cost = sum(w * abs(a - b) for a, edges in enumerate(neighbors) for b, w in edges.items())
+    new_cost = sum(
+        w * abs(sites[a] - sites[b]) for a, edges in enumerate(neighbors) for b, w in edges.items()
+    )
+    return layout if new_cost < original_cost else list(range(circuit.num_qubits))
+
+
 # Run every gate of circuit on a fresh MPS and return it (with .stats).
 def simulate(
     circuit: Circuit,
     *,
     max_bond_dimension: int | None = None,
     cutoff: float = DEFAULT_CUTOFF,
-    layout: Sequence[int] | None = None,
+    layout: Sequence[int] | str | None = None,
 ) -> MPS:
+    if isinstance(layout, str):
+        if layout != "interaction":
+            raise ValueError("layout must be 'interaction' or a sequence of qubit indices")
+        layout = interaction_layout(circuit)
     mps = MPS(
         circuit.num_qubits,
         layout=layout,
@@ -271,6 +306,8 @@ def simulate(
 # Final state as a flat little-endian vector, global phase included. Small n only.
 # options are passed to simulate().
 def statevector(circuit: Circuit, **options) -> np.ndarray:
+    if not circuit.num_qubits:
+        return np.array([np.exp(1j * circuit.global_phase)])
     mps = simulate(circuit, **options)
     return np.exp(1j * circuit.global_phase) * mps.to_statevector()
 
@@ -283,7 +320,7 @@ def run(
     *,
     max_bond_dimension: int | None = None,
     cutoff: float = DEFAULT_CUTOFF,
-    layout: Sequence[int] | None = None,
+    layout: Sequence[int] | str | None = None,
 ) -> tuple[dict[str, int], MPS]:
     check_sampling_args(circuit, shots)
     mps = simulate(circuit, max_bond_dimension=max_bond_dimension, cutoff=cutoff, layout=layout)
@@ -301,33 +338,9 @@ def sample_counts(
     *,
     max_bond_dimension: int | None = None,
     cutoff: float = DEFAULT_CUTOFF,
-    layout: Sequence[int] | None = None,
+    layout: Sequence[int] | str | None = None,
 ) -> dict[str, int]:
     counts, _ = run(
         circuit, shots, seed, max_bond_dimension=max_bond_dimension, cutoff=cutoff, layout=layout
     )
     return counts
-
-
-# --- helpers -------------------------------------------------------------------
-
-
-def _svd(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    try:
-        return np.linalg.svd(matrix, full_matrices=False)
-    except np.linalg.LinAlgError:
-        # LAPACK's default divide-and-conquer driver occasionally fails to
-        # converge; the slower QR-iteration driver is more robust.
-        return scipy.linalg.svd(matrix, full_matrices=False, lapack_driver="gesvd")
-
-
-# How many of the (descending) singular values to keep.
-def _num_to_keep(
-    weights: np.ndarray, total: float, cutoff: float, max_bond: int | None
-) -> int:
-    tail = np.cumsum(weights[::-1])  # tail[i] = total weight of the i+1 smallest values.
-    droppable = int(np.searchsorted(tail, cutoff * total, side="right"))
-    keep = max(1, weights.size - droppable)
-    if max_bond is not None:
-        keep = min(keep, max_bond)
-    return keep

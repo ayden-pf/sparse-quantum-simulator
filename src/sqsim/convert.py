@@ -19,10 +19,12 @@ measurement, unbound parameters) raises UnsupportedCircuitError.
 from __future__ import annotations
 
 import numbers
+from dataclasses import replace
 
 import numpy as np
-from qiskit import QuantumCircuit
+from qiskit import QuantumCircuit, transpile
 from qiskit.circuit import ControlFlowOp, Gate as QiskitGate, Instruction, ParameterExpression
+from qiskit.circuit.library import UnitaryGate
 from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Operator
 
@@ -35,12 +37,13 @@ class UnsupportedCircuitError(ValueError):
     """The circuit uses a feature the sqsim front end cannot represent."""
 
 
-def from_qiskit(qc: QuantumCircuit) -> Circuit:
+def from_qiskit(qc: QuantumCircuit, *, decompose_wide_gates: bool = False) -> Circuit:
     """Convert qc to an IR :class:~sqsim.ir.Circuit.
 
     Qubit/clbit indices are Qiskit's flat indices (qc.find_bit(bit).index),
     and gate matrices keep Qiskit's little-endian ordering, so no bit
-    reordering happens here.
+    reordering happens here. When requested, wider operations are synthesized
+    into one- and two-qubit gates for the TTN engine.
     """
     if qc.parameters:
         names = ", ".join(sorted(p.name for p in qc.parameters))
@@ -89,6 +92,15 @@ def from_qiskit(qc: QuantumCircuit) -> Circuit:
                 "only terminal measurements are supported"
             )
 
+        if decompose_wide_gates and len(qubits) > 2:
+            if op.num_clbits:
+                raise UnsupportedCircuitError(f"{where}: operation uses classical bits")
+            gates, phase = _lower_to_pairs(op, qubits, where)
+            circuit.global_phase += phase
+            for gate in gates:
+                circuit.add_gate(gate)
+            continue
+
         circuit.add_gate(
             Gate(
                 name=name,
@@ -99,6 +111,28 @@ def from_qiskit(qc: QuantumCircuit) -> Circuit:
         )
 
     return circuit
+
+
+def lower_gate(gate: Gate) -> tuple[list[Gate], float]:
+    """Synthesize a unitary already stored in the IR into one- and two-qubit gates."""
+    return _lower_to_pairs(UnitaryGate(gate.matrix), gate.qubits, f"gate {gate.name!r}")
+
+
+def _lower_to_pairs(
+    op: Instruction, qubits: tuple[int, ...], where: str
+) -> tuple[list[Gate], float]:
+    local = QuantumCircuit(len(qubits))
+    local.append(op, range(len(qubits)))
+    try:
+        compiled = transpile(local, basis_gates=["u", "cx"], optimization_level=0)
+    except QiskitError as exc:
+        if isinstance(op, UnitaryGate):
+            raise UnsupportedCircuitError(f"{where}: could not synthesize a two-qubit gate basis") from exc
+        # Some Qiskit gates expose a matrix but no definition for the transpiler.
+        return _lower_to_pairs(UnitaryGate(_unitary(op, where)), qubits, where)
+    lowered = from_qiskit(compiled)
+    gates = [replace(gate, qubits=tuple(qubits[q] for q in gate.qubits)) for gate in lowered.gates]
+    return gates, lowered.global_phase
 
 
 def _unitary(op: Instruction, where: str) -> np.ndarray:

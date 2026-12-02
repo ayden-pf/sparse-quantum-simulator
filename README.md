@@ -4,10 +4,8 @@ A gate-based quantum circuit simulator for Python that improves compute and memo
 
 This is a course project for CSC 569 (Quantum Computing), a graduate class at North Carolina State University.
 
-> **Status:** Early development. The Qiskit front end, the `Simulator.run()` API,
-> a dense state-vector baseline engine, and a matrix product state (MPS) engine
-> work and are tested against Qiskit Aer. A tree tensor network (TTN) engine is
-> in progress; structured (sparse) gate application and GPU support are planned.
+The CPU simulator provides dense state-vector, matrix product state (MPS), and
+balanced tree tensor network (TTN) engines through the same counts API.
 
 ## Development setup
 
@@ -30,31 +28,29 @@ import sqsim
 # Dense state vector (default): exact, memory 16 * 2**n bytes.
 counts = sqsim.Simulator().run(qc, shots=1024).result().get_counts()
 
-# Matrix product state: exact by default, approximate if the bond dimension is capped.
-sim = sqsim.Simulator(method="mps", max_bond_dimension=64)
-counts = sim.run(qc, shots=1024, seed=7).result().get_counts()
+result = sqsim.Simulator(method="mps", layout="interaction").run(qc, seed=42).result()
+counts = result.get_counts()
+stats = result.get_stats()
+
+counts = sqsim.Simulator(method="ttn", max_bond_dimension=16).run(qc).result().get_counts()
 ```
 
-Circuits may use any unitary gate Qiskit can give a matrix for, plus terminal
-measurements. Mid-circuit measurement, reset, and classical control flow are not
-supported yet.
+`dense` is the default. The tensor-network engines accept an optional maximum
+bond dimension and a relative discarded-weight `cutoff` per split (default
+`1e-24`). Setting `cutoff=0` and leaving the bond dimension uncapped keeps all
+nonzero singular values. MPS accepts the declared qubit order, an explicit
+permutation, or the `"interaction"` heuristic. TTN uses a balanced tree in
+declared qubit order and synthesizes gates wider than two qubits into one- and
+two-qubit gates. Both tensor-network engines sample counts directly from their
+tensors. The frontend supports unitary gates and terminal measurements.
 
-### Engines
+Unknown methods and unsupported or misspelled options raise `ValueError`
+when constructing `Simulator`. Pass `shots` and `seed` to `run()`.
 
-| `method` | Engine | Options |
-| --- | --- | --- |
-| `"dense"` | Full state vector; the correctness baseline | none |
-| `"mps"` | Matrix product state on a chain of qubits; non-adjacent gates are made adjacent with SWAPs | `max_bond_dimension` (default unlimited), `cutoff` (relative discarded weight per SVD, default `1e-24`), `layout` (qubit placed on each chain site) |
-
-Unknown methods and misspelled options raise `ValueError` when the
-`Simulator` is constructed.
-
-To add an engine (for example the TTN engine), create a module in
-`src/sqsim/engines/` that defines
-`sample_counts(circuit, shots, seed=None, *, <options>) -> dict[str, int]` and
-register it with one line in `ENGINES` in `src/sqsim/engines/__init__.py`. It
-is then available through `Simulator(method=...)` and is automatically covered
-by the shared tests in `tests/test_engines.py`.
+To add an engine, define `sample_counts(circuit, shots, seed=None, *, ...)`
+with explicit engine options and register the module in
+`src/sqsim/engines/__init__.py`. The simulator loads the selected engine on
+demand, and the shared tests in `tests/test_engines.py` cover each registered engine.
 
 ## Motivation
 
@@ -85,27 +81,33 @@ Treating a circuit as a network of connected tensors, rather than a fixed sequen
 
 - Carry gate structure into the tensor network, so diagonal and permutation gates cost far less than general gates
 - Identify portions of a circuit that belong to classes with known efficient simulation methods and route them accordingly
-- Parallelize within individual operations and across independent parts of a contraction, targeting the ARC cluster
 
-## Planned implementation
+## CPU implementation
 
-The library will accept Qiskit `QuantumCircuit` objects. The simulator class will provide a `run` function that returns a result object containing a counts dictionary of measurement outcomes.
-
-Internally, the simulator will:
-
-1. Convert the `QuantumCircuit` into the engine's representation, accounting for Qiskit's qubit endianness
-2. Simulate the circuit with an MPS-based engine, with possible extension to tree tensor networks (TTNs) if time permits
-3. Run tensor calculations with GPU parallelism, likely using PyTorch
+The dense baseline contracts each gate into the full state vector. MPS uses
+adjacent SWAPs to route nonlocal gates. TTN factors a two-qubit gate into a
+short sum of local operators, applies it along the tree path, and compresses
+the resulting bonds. Diagonal two-qubit gates have a direct factorization.
+General circuit contraction-path search is future work.
 
 ## Evaluation
 
-Test circuits of varying size and type, such as GHZ and Mermin-Bell, will be generated with the [SupermarQ](https://arxiv.org/abs/2202.11045) benchmark library. Each circuit will run on both Qiskit's simulators and this one, and the results will be compared on:
+The local CPU benchmark compares all three engines, MPS with reordering, and
+Aer state-vector and MPS. It uses SupermarQ GHZ, Mermin–Bell, and Hamiltonian
+Simulation circuits plus seeded random circuits with chain, shuffled-chain,
+and all-to-all connectivity. See the [evaluation](EVALUATION.md) for results.
 
-| Metric | Method |
-| --- | --- |
-| Correctness | Hellinger fidelity |
-| Time | Wrapping the simulator calls |
-| Memory usage | Peak resident memory of a fresh process that runs a single simulation, so Aer's C++ allocations and ours are counted the same way. For our engines we also report the size of the simulated state (16·2ⁿ bytes for dense, the peak total of the site tensors for MPS). Measuring GPU memory is still to be decided. |
+```bash
+python benchmarks/benchmark.py --sizes 4 8 --random-depths 4 8 --repeats 3 --bond-caps 4
+```
+
+The runner writes raw JSON Lines records and a Markdown summary under
+`results/`. It times simulator setup through counts after preparing a common
+gate sequence. A fresh worker measures peak process RSS. Tensor storage
+statistics, dense state size, and Hellinger fidelity against independent Aer
+samples are also recorded. Use `--max-dense-qubits` to set the dense cutoff and `--timeout`
+to limit each worker. For a quick smoke run, use `--sizes 4 --random-depths 2
+--repeats 1 --shots 256`.
 
 ## References
 

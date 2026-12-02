@@ -1,6 +1,7 @@
 """Public Simulator API, checked against Aer."""
 
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
+from qiskit.circuit import Clbit
 from qiskit.quantum_info import hellinger_fidelity
 from qiskit_aer import AerSimulator
 
@@ -36,6 +37,15 @@ def test_default_shots():
     qc = QuantumCircuit(1, 1)
     qc.measure(0, 0)
     assert sqsim.Simulator().run(qc).result().get_counts() == {"0": 1024}
+
+
+def test_register_formatting_combines_counts_for_matching_keys():
+    qc = QuantumCircuit(3)
+    qc.add_bits([Clbit()])
+    qc.add_register(ClassicalRegister(1, "a"), ClassicalRegister(1, "b"))
+    qc.h(0)
+    qc.measure(range(3), range(3))
+    assert sqsim.Simulator().run(qc, shots=100, seed=1).result().get_counts() == {"0 0": 100}
 
 
 # --- engine selection ----------------------------------------------------------

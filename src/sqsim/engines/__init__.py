@@ -12,6 +12,8 @@ rightmost, no register spaces); :mod:`sqsim.engines.sampling` builds those.
 Declare them as explicit keyword arguments, not ``**options``:
 ``sqsim.Simulator`` checks user options against this signature, so a typo
 fails at construction. An engine with no settings simply doesn't accept any.
+Engines with statistics can also define `run` with the same parameters and
+return `(counts, state)`, where `state.stats` is a dataclass.
 
 Adding an engine
 ----------------
@@ -29,7 +31,7 @@ from types import ModuleType
 ENGINES: dict[str, str] = {
     "dense": "sqsim.engines.dense",
     "mps": "sqsim.engines.mps",
-    # "ttn": "sqsim.engines.ttn",
+    "ttn": "sqsim.engines.ttn",
 }
 """Engine name (the ``method`` users pass) -> module implementing it."""
 

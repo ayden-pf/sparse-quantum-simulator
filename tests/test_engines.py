@@ -66,6 +66,13 @@ def test_same_seed_same_counts(engine):
     assert engine.sample_counts(c, 500, seed=42) == engine.sample_counts(c, 500, seed=42)
 
 
+def test_large_shot_totals_stay_exact(engine):
+    qc = QuantumCircuit(1, 1)
+    qc.measure(0, 0)
+    shots = 2**53 + 1
+    assert engine.sample_counts(from_qiskit(qc), shots, seed=1) == {"0": shots}
+
+
 def test_input_validation(engine):
     with pytest.raises(ValueError):
         engine.sample_counts(from_qiskit(QuantumCircuit(1)), 10)  # no clbits
