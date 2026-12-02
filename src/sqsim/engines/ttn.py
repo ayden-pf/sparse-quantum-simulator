@@ -16,7 +16,9 @@ from sqsim.ir import Circuit, Gate, GateKind
 class TTNStats:
     max_bond_dimension: int = 1
     num_svds: int = 0
-    discarded_weight: float = 0.0
+    discarded_weight: float = 0.0  # Sum of relative discarded weights over all truncations.
+    # Product of 1 - discarded over all truncations (1.0 means exact), as in MPSStats.
+    fidelity_estimate: float = 1.0
     peak_state_bytes: int = 0
 
 
@@ -92,7 +94,9 @@ class TTN:
             keep = num_to_keep(weights, total, self.cutoff, self.max_bond_dimension)
             kept = float(weights[:keep].sum())
             if kept:
-                self.stats.discarded_weight += float(weights[keep:].sum()) / total
+                discarded = float(weights[keep:].sum()) / total
+                self.stats.discarded_weight += discarded
+                self.stats.fidelity_estimate *= 1.0 - discarded
                 singular = singular[:keep] * np.sqrt(total / kept)
             else:
                 singular = singular[:keep]
