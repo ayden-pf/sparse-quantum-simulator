@@ -42,7 +42,11 @@ def make_circuit(family, size, depth, seed):
             "mermin-bell": benchmarks.MerminBell,
             "hamiltonian": benchmarks.HamiltonianSimulation,
         }
-        circuit = classes[family](size).qiskit_circuit()
+        if family == "hamiltonian":
+            # depth = number of Trotter steps of the 1D TFIM; entanglement grows with it.
+            circuit = benchmarks.HamiltonianSimulation(size, time_step=1, total_time=depth).qiskit_circuit()
+        else:
+            circuit = classes[family](size).qiskit_circuit()
 
     return transpile(circuit, basis_gates=["u", "cx", "cp"], optimization_level=0, seed_transpiler=seed)
 
@@ -209,10 +213,15 @@ def run_benchmarks(args):
 
         write(environment)
         circuit_path = Path(temporary) / "circuit.qpy"
+        def depths(family):
+            if family.startswith("random-"):
+                return args.random_depths
+            return args.hamiltonian_steps if family == "hamiltonian" else [None]
+
         cases = (
             (family, size, depth)
             for family, size in product(args.families, args.sizes)
-            for depth in (args.random_depths if family.startswith("random-") else [None])
+            for depth in depths(family)
         )
         for family, size, depth in cases:
             circuit_seed = int(SeedSequence(
@@ -222,7 +231,8 @@ def run_benchmarks(args):
                 "type": "run",
                 "family": family,
                 "qubits": size,
-                "random_depth": depth,
+                "random_depth": depth if family.startswith("random-") else None,
+                "hamiltonian_steps": depth if family == "hamiltonian" else None,
                 "circuit_seed": circuit_seed,
                 "shots": args.shots,
             }
@@ -293,7 +303,8 @@ def write_summary(raw_path, summary_path):
             if row["status"] != "ok":
                 failures.append(row)
             if row.get("role") == "comparison":
-                key = (row["family"], row["qubits"], row["random_depth"], row["method"], row["bond_cap"])
+                depth = row["random_depth"] if row["random_depth"] is not None else row.get("hamiltonian_steps")
+                key = (row["family"], row["qubits"], depth, row["method"], row["bond_cap"])
                 grouped[key].append(row)
 
     def median(rows, field, scale=1, digits=3):
@@ -314,10 +325,13 @@ def write_summary(raw_path, summary_path):
         "Statevector) up to the dense qubit limit. The exact-sampler row draws the same number "
         "of shots from that exact distribution, so it is the best fidelity any correct simulator "
         "can reach at that shot count. Beyond the limit the reference is sampled Aer MPS, or the "
-        "exact GHZ distribution where Aer does not support the width.",
+        "exact GHZ distribution where Aer does not support the width. Fidelity est. is the "
+        "tensor-network engine's own estimate of the state fidelity (product of 1 - discarded "
+        "weight over all truncations); it needs no reference, so it also applies beyond the limit. "
+        "Layers / steps is the number of random layers, or Trotter steps for hamiltonian.",
         "",
-        "| Circuit | Qubits | Random layers | Engine | Bond cap | OK / Runs | Median ms | Peak RSS MiB* | Tensor MiB* | Fidelity* | SWAPs* |",
-        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Circuit | Qubits | Layers / steps | Engine | Bond cap | OK / Runs | Median ms | Peak RSS MiB* | Tensor MiB* | Fidelity* | Fidelity est.* | SWAPs* |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for (family, size, depth, method, cap), rows in grouped.items():
         good = [row for row in rows if row["status"] == "ok"]
@@ -327,7 +341,7 @@ def write_summary(raw_path, summary_path):
             f"{cap if cap is not None else '—'} | {len(good)} / {len(rows)} | "
             f"{median(good, 'seconds', 1000)} | {median(good, 'peak_rss_bytes', 2**-20)} | "
             f"{median(stats, 'peak_state_bytes', 2**-20)} | {median(good, 'hellinger_fidelity', digits=4)} | "
-            f"{median(stats, 'num_swaps', digits=0)} |"
+            f"{median(stats, 'fidelity_estimate', digits=4)} | {median(stats, 'num_swaps', digits=0)} |"
         )
     lines.extend(["", "*Median across successful runs.", "", "## Incomplete runs", ""])
     if failures:
@@ -354,6 +368,10 @@ def main():
     parser.add_argument("--methods", nargs="+", choices=methods, default=methods)
     parser.add_argument("--sizes", type=int, nargs="+", default=[4, 8, 12])
     parser.add_argument("--random-depths", type=int, nargs="+", default=[4, 8])
+    parser.add_argument(
+        "--hamiltonian-steps", type=int, nargs="+", default=[1],
+        help="Trotter steps for the hamiltonian family (1D TFIM); MPS bond dimension grows as 2**steps",
+    )
     parser.add_argument("--bond-caps", type=int, nargs="+", default=[])
     parser.add_argument("--max-dense-qubits", type=int, default=22)
     parser.add_argument("--shots", type=int, default=1024)
@@ -366,8 +384,9 @@ def main():
     args = parser.parse_args()
     if min(args.sizes) < 2:
         parser.error("--sizes must be at least 2")
-    if min(*args.random_depths, *args.bond_caps, args.shots, args.repeats, args.threads, args.timeout) <= 0:
-        parser.error("depths, bond caps, shots, repeats, threads, and timeout must be positive")
+    if min(*args.random_depths, *args.hamiltonian_steps, *args.bond_caps,
+           args.shots, args.repeats, args.threads, args.timeout) <= 0:
+        parser.error("depths, steps, bond caps, shots, repeats, threads, and timeout must be positive")
     if args.seed < 0 or args.max_dense_qubits < 0:
         parser.error("seed and dense qubit limit must be non-negative")
     if args.output.resolve() == args.summary.resolve():
