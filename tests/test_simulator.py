@@ -1,6 +1,6 @@
 """Public Simulator API, checked against Aer."""
 
-from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
 from qiskit.quantum_info import hellinger_fidelity
 from qiskit_aer import AerSimulator
 
@@ -8,7 +8,8 @@ import sqsim
 
 
 def aer_counts(qc, shots):
-    return AerSimulator(seed_simulator=7).run(qc, shots=shots).result().get_counts()
+    aer = AerSimulator(seed_simulator=7)
+    return aer.run(transpile(qc, aer), shots=shots).result().get_counts()
 
 
 def test_run_bell_matches_aer():
@@ -35,3 +36,41 @@ def test_default_shots():
     qc = QuantumCircuit(1, 1)
     qc.measure(0, 0)
     assert sqsim.Simulator().run(qc).result().get_counts() == {"0": 1024}
+
+
+# --- engine selection ----------------------------------------------------------
+
+import pytest  # noqa: E402
+from qiskit.circuit.random import random_circuit  # noqa: E402
+
+from sqsim.engines import ENGINES  # noqa: E402
+
+
+@pytest.mark.parametrize("method", list(ENGINES))
+def test_every_method_matches_aer(method):
+    qc = random_circuit(6, 6, max_operands=2, seed=4, measure=True)
+    ours = sqsim.Simulator(method=method).run(qc, shots=10_000, seed=1).result().get_counts()
+    assert hellinger_fidelity(ours, aer_counts(qc, 10_000)) > 0.99
+
+
+def test_mps_options_are_passed_through():
+    qc = QuantumCircuit(40, 40)
+    qc.h(0)
+    for q in range(39):
+        qc.cx(q, q + 1)
+    qc.measure(range(40), range(40))
+    sim = sqsim.Simulator(method="mps", max_bond_dimension=2)
+    counts = sim.run(qc, shots=100, seed=0).result().get_counts()
+    assert set(counts) <= {"0" * 40, "1" * 40}
+
+
+def test_unknown_method():
+    with pytest.raises(ValueError, match="unknown method"):
+        sqsim.Simulator(method="nope")
+
+
+def test_bad_option_fails_at_construction():
+    with pytest.raises(ValueError, match="invalid options"):
+        sqsim.Simulator(method="dense", max_bond_dimension=4)  # dense has no options
+    with pytest.raises(ValueError, match="invalid options"):
+        sqsim.Simulator(method="mps", max_bond_dim=4)  # typo

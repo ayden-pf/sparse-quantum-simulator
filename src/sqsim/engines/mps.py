@@ -277,18 +277,35 @@ def statevector(circuit: Circuit, **options) -> np.ndarray:
 
 # Simulate and sample. Returns the counts and the final MPS, whose .stats say what it cost.
 def run(
-    circuit: Circuit, shots: int, seed: SeedLike = None, **options
+    circuit: Circuit,
+    shots: int,
+    seed: SeedLike = None,
+    *,
+    max_bond_dimension: int | None = None,
+    cutoff: float = DEFAULT_CUTOFF,
+    layout: Sequence[int] | None = None,
 ) -> tuple[dict[str, int], MPS]:
     check_sampling_args(circuit, shots)
-    mps = simulate(circuit, **options)
+    mps = simulate(circuit, max_bond_dimension=max_bond_dimension, cutoff=cutoff, layout=layout)
     bits, weights = mps.sample(shots, np.random.default_rng(seed))
     measured = [meas.qubit for meas in circuit.measurements]
     return counts_from_samples(bits[:, measured], circuit, weights=weights), mps
 
 
 # Simulate circuit and sample its terminal measurements (same output format as the dense engine).
-def sample_counts(circuit: Circuit, shots: int, seed: SeedLike = None, **options) -> dict[str, int]:
-    counts, _ = run(circuit, shots, seed, **options)
+# Options are spelled out (not **options) so sqsim.Simulator can reject typos up front.
+def sample_counts(
+    circuit: Circuit,
+    shots: int,
+    seed: SeedLike = None,
+    *,
+    max_bond_dimension: int | None = None,
+    cutoff: float = DEFAULT_CUTOFF,
+    layout: Sequence[int] | None = None,
+) -> dict[str, int]:
+    counts, _ = run(
+        circuit, shots, seed, max_bond_dimension=max_bond_dimension, cutoff=cutoff, layout=layout
+    )
     return counts
 
 
