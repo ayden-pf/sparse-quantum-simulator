@@ -51,47 +51,52 @@ def worker(request):
     import resource
 
     from qiskit import qpy, transpile
+    from qiskit.transpiler.exceptions import CircuitTooWideForTarget
 
     with open(request["circuit"], "rb") as stream:
         (circuit,) = qpy.load(stream)
     method = request["method"]
     shots = request["shots"]
     seed = request["seed"]
-    stats = {}
     if method.startswith("aer-"):
         from qiskit_aer import AerSimulator
-        from qiskit.transpiler.exceptions import CircuitTooWideForTarget
 
-        started = perf_counter()
         aer_method = "statevector" if method == "aer-statevector" else "matrix_product_state"
-        backend = AerSimulator(
-            method=aer_method,
-            device="CPU",
-            max_parallel_threads=request["threads"],
-            seed_simulator=seed,
-        )
-        try:
+
+        def execute():
+            backend = AerSimulator(
+                method=aer_method,
+                device="CPU",
+                max_parallel_threads=request["threads"],
+                seed_simulator=seed,
+            )
             compiled = transpile(circuit, backend, optimization_level=0, seed_transpiler=seed)
-        except CircuitTooWideForTarget as exc:
-            return {"status": "unsupported", "message": str(exc)}
-        result = backend.run(compiled, shots=shots).result()
-        if not result.success:
-            raise RuntimeError(result.status)
-        counts = result.get_counts()
+            result = backend.run(compiled, shots=shots).result()
+            if not result.success:
+                raise RuntimeError(result.status)
+            return result.get_counts(), {}
     else:
         from sqsim import Simulator
 
-        started = perf_counter()
         options = {}
         if method == "mps-reordered":
             options["layout"] = "interaction"
         if request["bond_cap"] is not None:
             options["max_bond_dimension"] = request["bond_cap"]
         engine = "mps" if method == "mps-reordered" else method
-        result = Simulator(method=engine, **options).run(circuit, shots=shots, seed=seed).result()
-        counts = result.get_counts()
-        stats = result.get_stats()
 
+        def execute():
+            result = Simulator(method=engine, **options).run(circuit, shots=shots, seed=seed).result()
+            return result.get_counts(), result.get_stats()
+
+    # Untimed warm-up: keeps lazy imports (e.g. scipy for the tensor-network
+    # engines) and other first-call setup out of the measured time.
+    try:
+        execute()
+    except CircuitTooWideForTarget as exc:
+        return {"status": "unsupported", "message": str(exc)}
+    started = perf_counter()
+    counts, stats = execute()
     elapsed = perf_counter() - started
     if method == "dense":
         stats["peak_state_bytes"] = 16 << circuit.num_qubits
@@ -105,6 +110,48 @@ def worker(request):
         "counts": counts,
         "stats": stats,
     }
+
+
+def exact_distribution(circuit):
+    """Exact probabilities of the circuit's terminal measurements.
+
+    Keys are bitstrings of length num_clbits (clbit 0 rightmost) without
+    register spaces, like counts after strip_spaces().
+    """
+    import numpy as np
+    from qiskit.quantum_info import Statevector
+
+    measured = [
+        (circuit.find_bit(inst.qubits[0]).index, circuit.find_bit(inst.clbits[0]).index)
+        for inst in circuit.data
+        if inst.operation.name == "measure"
+    ]
+    state = Statevector(circuit.remove_final_measurements(inplace=False))
+    probs = state.probabilities([qubit for qubit, _ in measured])  # bit j <-> measured[j]
+    width = circuit.num_clbits
+    distribution = {}
+    for outcome in np.flatnonzero(probs):
+        key = ["0"] * width
+        for j, (_, clbit) in enumerate(measured):
+            key[width - 1 - clbit] = str((int(outcome) >> j) & 1)
+        key = "".join(key)
+        distribution[key] = distribution.get(key, 0.0) + float(probs[outcome])
+    return distribution
+
+
+def sample_distribution(distribution, shots, seed):
+    """Draw shots samples from an exact distribution (the best any correct simulator can do)."""
+    import numpy as np
+
+    keys = list(distribution)
+    probs = np.array([distribution[key] for key in keys])
+    hits = np.random.default_rng(seed).multinomial(shots, probs / probs.sum())
+    return {key: int(hit) for key, hit in zip(keys, hits) if hit}
+
+
+def strip_spaces(counts):
+    """Drop classical-register separators so keys match exact_distribution()."""
+    return {key.replace(" ", ""): value for key, value in counts.items()}
 
 
 def isolated_run(request, timeout):
@@ -190,23 +237,37 @@ def run_benchmarks(args):
             with circuit_path.open("wb") as stream:
                 qpy.dump(circuit, stream)
 
-            reference = "aer-statevector" if size <= args.max_dense_qubits else "aer-mps"
+            # Small circuits: compare against the exact distribution (Qiskit Statevector).
+            # Larger ones: fall back to sampled Aer MPS, or the exact GHZ distribution.
+            exact = exact_distribution(circuit) if size <= args.max_dense_qubits else None
+            reference = "exact-statevector" if exact is not None else "aer-mps"
             print(f"{family} n={size} depth={depth} reference={reference}", file=sys.stderr, flush=True)
             for repeat in range(args.repeats):
                 seed = args.seed + 2 * repeat
                 trial = {**base, "repeat": repeat}
                 request = {"circuit": str(circuit_path), "threads": args.threads, "shots": args.shots}
-                ref = isolated_run(
-                    {**request, "method": reference, "seed": seed + 1, "bond_cap": None}, args.timeout
-                )
-                write({**trial, "method": reference, "role": "reference", "seed": seed + 1,
-                       "bond_cap": None, **ref})
                 reference_method = reference
-                if family == "ghz" and ref["status"] == "unsupported":
-                    reference_method = "exact-ghz"
-                    ref = {"status": "ok", "counts": {"0" * size: 0.5, "1" * size: 0.5}}
-                    write({**trial, "method": reference_method, "role": "reference",
-                           "seed": None, "bond_cap": None, **ref})
+                if exact is not None:
+                    ref = {"status": "ok", "counts": exact}
+                    if repeat == 0:
+                        write({**trial, "method": reference, "role": "reference",
+                               "seed": None, "bond_cap": None, **ref})
+                    ideal = sample_distribution(exact, args.shots, seed)
+                    write({**trial, "method": "exact-sampler", "role": "comparison", "seed": seed,
+                           "bond_cap": None, "reference_method": reference, "status": "ok",
+                           "counts": ideal, "stats": {},
+                           "hellinger_fidelity": hellinger_fidelity(ideal, exact)})
+                else:
+                    ref = isolated_run(
+                        {**request, "method": reference, "seed": seed + 1, "bond_cap": None}, args.timeout
+                    )
+                    write({**trial, "method": reference, "role": "reference", "seed": seed + 1,
+                           "bond_cap": None, **ref})
+                    if family == "ghz" and ref["status"] == "unsupported":
+                        reference_method = "exact-ghz"
+                        ref = {"status": "ok", "counts": {"0" * size: 0.5, "1" * size: 0.5}}
+                        write({**trial, "method": reference_method, "role": "reference",
+                               "seed": None, "bond_cap": None, **ref})
                 for method, cap in settings:
                     if size > args.max_dense_qubits and method in {"dense", "aer-statevector"}:
                         result = {"status": "skipped", "message": "exceeds configured dense qubit limit"}
@@ -215,7 +276,9 @@ def run_benchmarks(args):
                             {**request, "method": method, "bond_cap": cap, "seed": seed}, args.timeout
                         )
                         if result["status"] == ref["status"] == "ok":
-                            result["hellinger_fidelity"] = hellinger_fidelity(result["counts"], ref["counts"])
+                            result["hellinger_fidelity"] = hellinger_fidelity(
+                                strip_spaces(result["counts"]), strip_spaces(ref["counts"])
+                            )
                     write({**trial, "method": method, "role": "comparison", "seed": seed,
                            "bond_cap": cap, "reference_method": reference_method, **result})
 
@@ -243,11 +306,15 @@ def write_summary(raw_path, summary_path):
         f"Ran on {environment['hostname']} ({environment['machine']}, {environment['platform']}) "
         f"with Python {environment['python']} and {environment['threads']} thread(s) per engine.",
         "",
-        "Times include simulator setup through counts after the common gate sequence is prepared. "
-        "Peak RSS is the whole worker process. Tensor MiB is the engine's peak stored state size "
-        "and excludes decomposition workspace and sampling buffers. Fidelity compares independent "
-        "samples against Aer, so Aer compared with itself indicates the effect of finite shots. "
-        "GHZ runs beyond Aer's supported width use the exact GHZ distribution as the reference.",
+        "Times cover simulator setup through counts after the common gate sequence is prepared, "
+        "measured on a second run after an untimed warm-up, so imports and first-call setup are "
+        "excluded. Peak RSS is the whole worker process. Tensor MiB is the engine's peak stored "
+        "state size and excludes decomposition workspace and sampling buffers. Fidelity is the "
+        "Hellinger fidelity of the sampled counts against the exact distribution (Qiskit "
+        "Statevector) up to the dense qubit limit. The exact-sampler row draws the same number "
+        "of shots from that exact distribution, so it is the best fidelity any correct simulator "
+        "can reach at that shot count. Beyond the limit the reference is sampled Aer MPS, or the "
+        "exact GHZ distribution where Aer does not support the width.",
         "",
         "| Circuit | Qubits | Random layers | Engine | Bond cap | OK / Runs | Median ms | Peak RSS MiB* | Tensor MiB* | Fidelity* | SWAPs* |",
         "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
