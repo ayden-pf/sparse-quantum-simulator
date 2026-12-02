@@ -5,7 +5,7 @@ import pytest
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 from qiskit.circuit import Gate
 from qiskit.circuit.random import random_circuit
-from qiskit.quantum_info import hellinger_fidelity, random_unitary
+from qiskit.quantum_info import Statevector, hellinger_fidelity, random_unitary
 from qiskit_aer import AerSimulator
 
 from sqsim import Simulator
@@ -155,3 +155,18 @@ def test_invalid_engine_options():
         Simulator(method="ttn", layout="interaction")
     with pytest.raises(ValueError, match="invalid options.*seed"):
         Simulator(method="ttn", seed=1)
+
+
+@pytest.mark.parametrize("engine", [mps, ttn])
+@pytest.mark.parametrize("seed", [0, 2])
+def test_fidelity_estimate_tracks_true_fidelity(engine, seed):
+    qc = random_circuit(8, 12, max_operands=2, seed=seed)
+    circuit = from_qiskit(qc)
+    exact = Statevector(qc).data
+    assert engine.simulate(circuit).stats.fidelity_estimate > 1 - 1e-12  # uncapped is exact
+    for cap in (4, 8):
+        state = engine.simulate(circuit, max_bond_dimension=cap)
+        true = abs(np.vdot(exact, np.exp(1j * circuit.global_phase) * state.to_statevector())) ** 2
+        # The product of per-SVD fidelities is an estimate, not a bound; it should be close.
+        assert state.stats.fidelity_estimate < 1
+        assert abs(state.stats.fidelity_estimate - true) < 0.05
