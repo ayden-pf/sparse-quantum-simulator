@@ -175,59 +175,123 @@ class TTN:
 
         return contract(self.root).reshape((2,) * self.num_qubits).T.reshape(-1)
 
-    def _message(self, node: int, messages: list[np.ndarray]) -> np.ndarray:
-        left, right = self.children[node]
-        tensor = self.tensors[node]
-        with_left = np.tensordot(messages[left], tensor, axes=(0, 0))
-        with_both = np.tensordot(messages[right], with_left, axes=(0, 1))
-        return np.tensordot(with_both, tensor.conj().swapaxes(0, 1), axes=((0, 1), (0, 1)))
-
-    def _project(
-        self, messages: list[np.ndarray], path: list[int], bit: int
-    ) -> tuple[float, list[np.ndarray]]:
-        updated = messages.copy()
-        leaf = self.tensors[path[0]][bit]
-        updated[path[0]] = np.outer(leaf, leaf.conj())
-        for node in path[1:]:
-            updated[node] = self._message(node, updated)
-        return max(0.0, float(updated[self.root][0, 0].real)), updated
-
     def sample(
         self, qubits: Sequence[int], shots: int, rng: np.random.Generator
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Draw weighted measurement prefixes by contracting tree environments."""
-        messages = []
-        for node, tensor in enumerate(self.tensors):
-            message = (
-                self._message(node, messages)
-                if self.children[node]
-                else tensor.T @ tensor.conj()
-            )
-            messages.append(message)
+        """Draw ``shots`` samples of ``qubits`` as weighted branches.
 
-        paths = [self._ancestors(qubit) for qubit in qubits]
-        pending = [((), shots, messages)]
-        outcomes = []
-        weights = []
-        while pending:
-            prefix, weight, messages = pending.pop()
-            if len(prefix) == len(paths):
-                outcomes.append(prefix)
-                weights.append(weight)
-                continue
+        Returns ``(bits, weights)``: ``bits[i, j]`` is the outcome of
+        ``qubits[j]`` in branch ``i``, and ``weights[i]`` is how many shots it
+        stands for. Rows can repeat when only unmeasured qubits differ;
+        ``counts_from_samples`` merges them.
 
-            path = paths[len(prefix)]
-            p0, zero = self._project(messages, path, 0)
-            p1, one = self._project(messages, path, 1)
-            if p0 + p1 == 0:
+        The tree is first made canonical toward the root, so every other tensor
+        is an isometry pointing up and an unsampled subtree contracts to the
+        identity. Leaves are then sampled in order (qubit 0 first). Once all
+        leaves of a subtree are sampled, the subtree collapses to one vector per
+        branch, so each step only contracts the path from the current leaf to
+        the root. All live branches are processed together in batched array
+        operations, and shots are split with binomial draws, so the work grows
+        with the number of distinct prefixes rather than with shots.
+        """
+        path = self._ancestors(self.center)
+        for node, parent in zip(path, path[1:]):
+            self._factor_toward(node, parent)
+        self.center = self.root
+
+        weights = np.array([shots], dtype=np.int64)
+        bits = np.zeros((1, 0), dtype=np.uint8)
+        finished: dict[int, np.ndarray] = {}  # subtree root -> (branches, parent bond) vector
+        max_bond = max(max(tensor.shape) for tensor in self.tensors)
+
+        for leaf in range(self.num_qubits):
+            # Amplitudes of both outcomes of this leaf: (bit, branch, bond).
+            amps = np.repeat(self.tensors[leaf][:, None, :], len(weights), axis=1)
+            # Close every subtree whose last leaf this is. Its left part is
+            # already finished, so the result is still a single vector.
+            node, absorbed = leaf, []
+            while (parent := self.parents[node]) is not None and self.children[parent][1] == node:
+                left = self.children[parent][0]
+                absorbed.append(left)
+                amps = _batched_apply(amps[:, :, None, :], finished[left], self.tensors[parent])[:, :, 0]
+                node = parent
+            top = node
+
+            # Probability of each outcome, computed in chunks of branches so the
+            # intermediate arrays (about bond**3 per branch) stay bounded.
+            probs = np.empty((2, len(weights)))
+            chunk = max(1, _CHUNK_BYTES // (32 * max_bond**3))
+            for start in range(0, len(weights), chunk):
+                rows = slice(start, start + chunk)
+                probs[:, rows] = self._outcome_probabilities(
+                    amps[:, rows], {k: v[rows] for k, v in finished.items()}, top
+                )
+            total = probs.sum(axis=0)
+            if np.any(total <= 0):
                 raise FloatingPointError("TTN measurement prefix has zero norm")
-            ones = rng.binomial(weight, p1 / (p0 + p1))
-            for bit, count, probability, child in ((0, weight - ones, p0, zero), (1, ones, p1, one)):
-                if count:
-                    for node in path:
-                        child[node] = child[node] / probability
-                    pending.append(((*prefix, bit), count, child))
-        return np.asarray(outcomes, dtype=np.uint8), np.asarray(weights, dtype=np.int64)
+            ones = rng.binomial(weights, np.clip(probs[1] / total, 0.0, 1.0))
+
+            kept = [k for k in finished if k not in absorbed]
+            parts: dict[int, list[np.ndarray]] = {k: [] for k in (*kept, top)}
+            next_weights, next_bits = [], []
+            for bit, counts in ((0, weights - ones), (1, ones)):
+                alive = counts > 0
+                # Normalize so the conditioned state has unit norm.
+                parts[top].append(amps[bit, alive] / np.sqrt(probs[bit, alive])[:, None])
+                for k in kept:
+                    parts[k].append(finished[k][alive])
+                next_weights.append(counts[alive])
+                next_bits.append(np.hstack([bits[alive], np.full((alive.sum(), 1), bit, np.uint8)]))
+            finished = {k: np.concatenate(v) for k, v in parts.items()}
+            weights = np.concatenate(next_weights)
+            bits = np.concatenate(next_bits)
+
+        return bits[:, list(qubits)], weights
+
+    def _outcome_probabilities(
+        self, amps: np.ndarray, finished: dict[int, np.ndarray], top: int
+    ) -> np.ndarray:
+        """Unnormalized probability of each outcome of the current leaf, per branch.
+
+        ``amps`` is (bit, branch, bond) for the finished subtree rooted at
+        ``top``. Contracts the rest of the path to the root. The reduced state
+        is kept as factor^H @ factor, with factor of shape (bit, branch, k, bond)
+        and k compressed to at most the bond dimension.
+        """
+        factor = amps[:, :, None, :]
+        current = top
+        while (parent := self.parents[current]) is not None:
+            tensor = self.tensors[parent]
+            left, _ = self.children[parent]
+            if current == left:  # unsampled right subtree: identity
+                s, x, k, a = factor.shape
+                factor = (factor.reshape(-1, a) @ tensor.reshape(a, -1)).reshape(
+                    s, x, k * tensor.shape[1], tensor.shape[2]
+                )
+                if factor.shape[2] > factor.shape[3]:
+                    factor = np.linalg.qr(factor, mode="r")
+            else:  # finished left subtree
+                factor = _batched_apply(factor, finished[left], tensor)
+            current = parent
+        return np.einsum("sxkc,sxkc->sx", factor, factor.conj()).real
+
+
+_CHUNK_BYTES = 1 << 28
+"""Rough memory budget (256 MiB) for the per-chunk arrays in TTN.sample."""
+
+
+def _batched_apply(factor: np.ndarray, left: np.ndarray, tensor: np.ndarray) -> np.ndarray:
+    """Contract a parent node with a finished left child, per branch.
+
+    ``factor`` is (bit, branch, k, b) on the right child's bond, ``left`` is
+    (branch, a) for the finished left child, and ``tensor`` is the parent's
+    (a, b, c). Returns (bit, branch, k, c), using batched matrix products.
+    """
+    s, x, k, b = factor.shape
+    a, _, c = tensor.shape
+    with_left = (left @ tensor.reshape(a, -1)).reshape(x, b, c)
+    out = factor.transpose(1, 0, 2, 3).reshape(x, s * k, b) @ with_left
+    return out.reshape(x, s, k, c).transpose(1, 0, 2, 3)
 
 
 def simulate(circuit: Circuit, **options) -> TTN:
