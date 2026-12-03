@@ -19,7 +19,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import NullFormatter, ScalarFormatter
+from matplotlib.ticker import FuncFormatter, NullFormatter
 
 # Okabe-Ito colour-blind-safe palette, one fixed colour per engine.
 COLORS = {
@@ -87,13 +87,18 @@ def series(rows, engine, **where):
     return sorted(pts, key=lambda r: (r["n"], r["depth"] or 0))
 
 
+def plain_number(value, _pos=None):
+    """Tick label without scientific notation: 1, 10, 1,000, 0.5."""
+    return f"{value:,.0f}" if value >= 1 else f"{value:g}"
+
+
 def save(fig, out, name):
     # Plain tick labels on log axes (no overlapping minor-tick labels).
     for ax in fig.axes:
         for axis in (ax.xaxis, ax.yaxis):
             if axis.get_scale() == "log":
                 axis.set_minor_formatter(NullFormatter())
-                axis.set_major_formatter(ScalarFormatter())
+                axis.set_major_formatter(FuncFormatter(plain_number))
     out.mkdir(parents=True, exist_ok=True)
     path = out / name
     fig.savefig(path, bbox_inches="tight")
@@ -220,13 +225,78 @@ def fig_ttn_sampler(results, out):
     save(fig, out, "fig6_ttn_sampler.png")
 
 
+def read_tradeoff(*paths):
+    """Rows of cap_tradeoff.py output: {circuit, engine, cap, shots, t1, tn, mem, fid}.
+
+    Duplicate (circuit, engine, cap, shots) runs are averaged.
+    """
+    groups = {}
+    for path in paths:
+        shots = None
+        for line in Path(path).read_text().splitlines():
+            head = re.match(r"^\d+ qubits, .* (\d+) shots", line)
+            if head:
+                shots = int(head.group(1))
+                continue
+            m = re.match(r"^(ising|ghz)\s+(\S+)\s+(\d+|—)\s+\|\s+([\d.]+) ms\s+([\d.]+) ms\s+\|\s+([\d.]+) MiB"
+                         r".*\|\s+([\d.]+)", line)
+            if m and shots:
+                circuit, engine, cap, t1, tn, mem, fid = m.groups()
+                key = (circuit, engine, None if cap == "—" else int(cap), shots)
+                groups.setdefault(key, []).append((float(t1), float(tn), float(mem), float(fid)))
+    rows = []
+    for (circuit, engine, cap, shots), runs in groups.items():
+        t1, tn, mem, fid = (sum(col) / len(col) for col in zip(*runs))
+        rows.append({"circuit": circuit, "engine": engine, "cap": cap, "shots": shots,
+                     "t1": t1, "tn": tn, "mem": mem, "fid": fid})
+    return rows
+
+
+TRADEOFF_ENGINES = {"sqsim-mps": ("mps", "o"), "aer-mps": ("aer-mps", "s")}
+
+
+def fig_shots_time_memory(results, out):
+    rows = read_tradeoff(results / "cap-tradeoff.txt", results / "cap-tradeoff-shots.txt")
+    cases = (("ising", None, "-", "Ising, uncapped (χ 253)"),
+             ("ising", 32, "--", "Ising, cap 32"),
+             ("ghz", None, ":", "GHZ (χ 2)"))
+    fig, (ax_t, ax_m) = plt.subplots(1, 2, figsize=(10.5, 4))
+    for circuit, cap, style, case_label in cases:
+        for engine, (color_key, marker) in TRADEOFF_ENGINES.items():
+            pts = sorted((r for r in rows if r["circuit"] == circuit and r["engine"] == engine and r["cap"] == cap),
+                         key=lambda r: r["shots"])
+            if not pts:
+                continue
+            label = f"{LABELS[color_key]}: {case_label}"
+            # Time: the 1-shot point comes from the same runs (simulation only).
+            xs = [1] + [p["shots"] for p in pts]
+            ys = [min(p["t1"] for p in pts)] + [p["tn"] for p in pts]
+            ax_t.plot(xs, ys, style, marker=marker, color=COLORS[color_key], label=label, lw=2, ms=6)
+            ax_m.plot([p["shots"] for p in pts], [p["mem"] for p in pts], style, marker=marker,
+                      color=COLORS[color_key], lw=2, ms=6)
+    ax_t.text(0.97, 0.97, "Aer MPS uncapped at 65,536 shots\nnot run (would take ≈10 min)", transform=ax_t.transAxes,
+              ha="right", va="top", fontsize=8, color="#555555")
+    ax_t.set(xscale="log", yscale="log", xlabel="shots (log scale)", ylabel="time (ms, log scale)",
+             title="Time: simulation + sampling")
+    ax_t.set_xticks([1, 1024, 8192, 65536], ["1", "1,024", "8,192", "65,536"])
+    ax_t.set_ylim(0.5, 2e6)
+    ax_m.set(xscale="log", xlabel="shots (log scale)", ylabel="peak memory above baseline (MiB)",
+             title="Memory: peak RSS increase")
+    ax_m.set_xticks([1024, 8192, 65536], ["1,024", "8,192", "65,536"])
+    ax_m.set_ylim(bottom=-5)
+    handles, labels = ax_t.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=8, bbox_to_anchor=(0.5, -0.12))
+    fig.suptitle("20 qubits, one thread: sqsim MPS samples all shots in one sweep, Aer MPS one shot at a time", y=1.02)
+    save(fig, out, "fig7_shots_time_memory.png")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--results", type=Path, default=Path("results"))
     parser.add_argument("--out", type=Path, default=Path("docs/figures"))
     args = parser.parse_args()
     for make in (fig_ghz_scaling, fig_ising_vs_aer, fig_cap_accuracy, fig_speed_vs_accuracy,
-                 fig_estimate_vs_true, fig_ttn_sampler):
+                 fig_estimate_vs_true, fig_ttn_sampler, fig_shots_time_memory):
         make(args.results, args.out)
 
 
