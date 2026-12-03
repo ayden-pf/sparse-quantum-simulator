@@ -52,6 +52,19 @@ with explicit engine options and register the module in
 `src/sqsim/engines/__init__.py`. The simulator loads the selected engine on
 demand, and the shared tests in `tests/test_engines.py` cover each registered engine.
 
+## Demo notebook
+
+[notebooks/demo.ipynb](notebooks/demo.ipynb) walks through the library with
+code and explanations: running circuits on every engine against Qiskit Aer,
+gate classification, exact-state checks, a 60-qubit GHZ state, speed against
+Aer MPS on an Ising chain, the bond-cap speed/accuracy trade-off, qubit
+reordering, and the unsupported mid-circuit cases. It runs in under a minute.
+
+```bash
+pip install -e ".[dev,notebook]"
+jupyter lab notebooks/demo.ipynb
+```
+
 ## Motivation
 
 Access to quantum hardware is limited, and today's devices produce unreliable results because of decoherence and hardware fragility. Classical simulators give programmers a way to run quantum circuits without hardware, and their noiseless execution lets researchers separate algorithm bugs from hardware errors.

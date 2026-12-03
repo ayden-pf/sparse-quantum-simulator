@@ -25,6 +25,12 @@ bench = [
     "supermarq>=0.5",
     "matplotlib>=3.8"
 ]
+# Running the demo notebook (notebooks/demo.ipynb); combine with dev for qiskit-aer.
+notebook = [
+    "jupyterlab>=4",
+    "matplotlib>=3.8",
+    "pylatexenc>=2.10",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
